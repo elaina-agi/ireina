@@ -2,6 +2,8 @@
 import { Font } from "astro:assets";
 import Snackbar from "@components/atoms/overlay/Snackbar.svelte";
 import ConfigCarrier from "@components/system/ConfigCarrier.astro";
+import ArticleViews from '@components/system/ArticleViews.astro';
+import { articleViewsConfig } from '../analytics/config';
 import UmamiRuntime from "@components/system/UmamiRuntime.astro";
 import { resolveAsset } from "@utils/asset-utils";
 import { pathsEqual, toAbsoluteUrl, url } from "@utils/url-utils";
@@ -87,7 +89,9 @@ const textureOptions = resolveTextureOptions();
 const defaultTexturePreset = textureOptions.defaultPreset;
 const defaultTextureOpacity = textureOptions.defaultOpacity;
 const textureEnabled = textureOptions.enable;
-const umamiOptions = resolveUmamiOptions(umamiConfig);
+const articleViews = articleViewsConfig(import.meta.env.PUBLIC_UMAMI_WEBSITE_ID, import.meta.env.PUBLIC_UMAMI_SCRIPT_URL);
+// Article analytics must be the only owner of Umami pageview events.
+const umamiOptions = articleViews ? null : resolveUmamiOptions(umamiConfig);
 
 const hasDesktopBanner = hasBannerImages(siteConfig.banner.src.desktop);
 const hasMobileBanner = hasBannerImages(siteConfig.banner.src.mobile);
@@ -241,6 +245,7 @@ const hasMonoFont =
 		data-banner-has-mobile={String(hasMobileBanner)}
 	>
 		<ConfigCarrier></ConfigCarrier>
+		{articleViews && <ArticleViews config={articleViews} />}
 		{umamiOptions && <UmamiRuntime />}
 		{textureEnabled && (
 			<div
@@ -392,6 +397,9 @@ scrollFunction();
 
 <script>
 import { appearanceConfig as config } from "../appearance/config";
+if (import.meta.env.PUBLIC_UMAMI_SCRIPT_URL && import.meta.env.PUBLIC_UMAMI_WEBSITE_ID) {
+	void import('../analytics/article-views').then(({ initArticleViews }) => initArticleViews());
+}
 if (config.enable) void import("../appearance/runtime").then(({ initAppearance }) => initAppearance());
 </script>
 
