@@ -1,4 +1,4 @@
-// No visitor ID or cookies: only the expiry of each [Umami website, post path].
+// IndexedDB is origin-scoped. No visitor ID, cookies or analytics-provider ID.
 const WINDOW_MS = 30 * 60 * 1000;
 const STORE = 'posts';
 
@@ -14,15 +14,15 @@ function openDatabase(): Promise<IDBDatabase> {
 }
 
 /** All tabs share this read-write transaction. Only its winner may send a pageview. */
-export async function claimArticleView(websiteId: string, path: string): Promise<boolean> {
+export async function claimArticleView(path: string): Promise<boolean> {
 	const db = await openDatabase();
 	try {
 		return await new Promise<boolean>((resolve, reject) => {
 			const tx = db.transaction(STORE, 'readwrite');
 			const posts = tx.objectStore(STORE);
-			// Umami decodes the pathname when it stores a view. Equivalent UTF-8
-			// encodings must therefore share the same local window, too.
-			const key = [websiteId.toLowerCase(), decodeURI(path)];
+			// Use a string key, independent of optional dashboard configuration.
+			// Old provider-keyed entries simply expire during normal cleanup.
+			const key = decodeURI(path);
 			let claimed = false;
 			tx.oncomplete = () => resolve(claimed);
 			tx.onabort = () => reject(tx.error ?? new Error('Article view storage unavailable'));

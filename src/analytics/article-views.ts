@@ -1,100 +1,87 @@
 import { claimArticleView } from './article-view-window';
+import { articleKey, counterUrl, GOAT_SCRIPT, publicCount } from './config';
 
-type TrackPayload = Record<string, unknown>;
-type Tracker = { track: (override: (payload: TrackPayload) => TrackPayload) => unknown };
-type AnalyticsWindow = Window & { umami?: Tracker };
+type Hit = { path: string; title: string; referrer: string; no_session: true };
+type Goat = { no_onload?: boolean; no_events?: boolean; count?: (hit: Hit) => void; filter?: () => string | false };
+type StatsWindow = Window & { goatcounter?: Goat; doNotTrack?: string };
 
-/** One persistent tracker; never enable its automatic history/page tracking too. */
-function loadTracker(config: DOMStringMap) {
-	let pending: Promise<Tracker> | undefined;
-	return () => {
-		if (!pending) {
-			pending = new Promise<Tracker>((resolve, reject) => {
-				const script = document.createElement('script');
-				script.async = true;
-				script.src = config.scriptUrl!;
-				script.dataset.websiteId = config.websiteId!;
-				script.dataset.autoTrack = 'false';
-				script.dataset.doNotTrack = 'true';
-				script.dataset.swupIgnoreScript = '';
-				const fail = () => { script.remove(); reject(new Error('Tracker unavailable')); };
-				script.onerror = fail;
-				script.onload = () => {
-					const tracker = (window as AnalyticsWindow).umami;
-					if (typeof tracker?.track === 'function') resolve(tracker);
-					else fail();
-				};
-				// Loading even an async script before window.load can hold that event
-				// open and delay Swup's own startup. Never make navigation wait for analytics.
-				const append = () => document.body.append(script);
-				if (document.readyState === 'complete') append();
-				else window.addEventListener('load', append, { once: true });
-			}).catch((error) => { pending = undefined; throw error; });
-		}
+function prefersNotToTrack() {
+	const nav = navigator as Navigator & { globalPrivacyControl?: boolean; msDoNotTrack?: string };
+	return nav.globalPrivacyControl === true || [nav.doNotTrack, nav.msDoNotTrack, (window as StatsWindow).doNotTrack]
+		.some(value => value === '1' || value === 'yes');
+}
+
+function createReporter(endpoint: string) {
+	const host = window as StatsWindow;
+	let pending: Promise<Goat> | undefined;
+	function load() {
+		pending ??= new Promise<Goat>((resolve, reject) => {
+			const options = { no_onload: true, no_events: true };
+			Object.assign(host.goatcounter ??= {}, options);
+			const script = document.createElement('script');
+			script.src = GOAT_SCRIPT;
+			script.async = true;
+			script.dataset.goatcounter = endpoint;
+			script.dataset.goatcounterSettings = JSON.stringify(options);
+			script.dataset.swupIgnoreScript = '';
+			const fail = () => { script.remove(); reject(new Error('GoatCounter unavailable')); };
+			script.onerror = fail;
+			script.onload = () => typeof host.goatcounter?.count === 'function' ? resolve(host.goatcounter) : fail();
+			// A slow tracker must not hold window.load (and therefore Swup) open.
+			const append = () => document.body.append(script);
+			if (document.readyState === 'complete') append();
+			else window.addEventListener('load', append, { once: true });
+		}).catch(error => { pending = undefined; throw error; });
 		return pending;
+	}
+	return async (hit: Hit) => {
+		if (prefersNotToTrack()) return;
+		try {
+			const gc = await load();
+			if (!prefersNotToTrack() && !gc.filter?.() && await claimArticleView(hit.path)) gc.count!(hit);
+		} catch { /* No tracker or shared storage: skip, never substitute a second tracker. */ }
 	};
 }
 
-/** Install on the persistent shell, including when the first page isn't a post. */
+async function readTotal(endpoint: string, path: string): Promise<number | null> {
+	try {
+		const response = await fetch(counterUrl(endpoint, path), { credentials: 'omit', referrerPolicy: 'no-referrer' });
+		return response.ok ? publicCount((await response.json())?.count) : null;
+	} catch { return null; }
+}
+
 export function initArticleViews() {
 	const template = document.querySelector<HTMLTemplateElement>('#article-views-template');
-	if (!template || template.dataset.bound) return;
+	const prototype = template?.content.firstElementChild;
+	const endpoint = template?.dataset.endpoint;
+	if (!template || !prototype || !endpoint || template.dataset.bound || template.dataset.siteOrigin !== location.origin) return;
 	template.dataset.bound = 'true';
-	const tracker = loadTracker(template.dataset);
-	let activePath: string | null = null;
-	let lastPath = '';
-	let request: AbortController | undefined;
+	const report = createReporter(endpoint);
+	let active: { path: string; total: Promise<number | null> } | null = null;
+	let previous = document.referrer ? (() => { try { return new URL(document.referrer).origin; } catch { return ''; } })() : '';
 
 	function update() {
 		const main = document.querySelector<HTMLElement>('#swup-container');
-		const rawPath = location.pathname;
-		// Match the blog's public post routes. Prefetch, failed navigations,
-		// query changes and in-page anchors never start another visit.
-		const path = main?.dataset.currentPage === 'post' && /^\/posts\/.+/.test(rawPath)
-			? `${rawPath.replace(/\/+$/, '')}/` : null;
-		const entered = activePath !== path;
-		const referrer = lastPath;
-		lastPath = rawPath;
-		activePath = path;
-		if (entered) { request?.abort(); request = undefined; }
-		if (!path) return;
-		if (entered) {
-			const title = main?.dataset.bannerTitle || document.title;
-			// Capture the completed visit now, even if the SDK loads after the
-			// next navigation. No query strings, anchors or external referrer data.
-			const websiteId = template!.dataset.websiteId!;
-			void tracker().then(async client => {
-				// Don't start the window for a blocked SDK. Reserve it atomically
-				// before sending, so even simultaneous tabs can only send once.
-				if (await claimArticleView(websiteId, path)) {
-					await client.track(payload => ({ ...payload, url: path, title, referrer }));
-				}
-			}).catch(() => { /* No persistent storage or tracker: skip, never inflate the total. */ });
+		const path = main?.dataset.currentPage === 'post' ? articleKey(location.pathname) : null;
+		const referrer = previous;
+		previous = location.origin + location.pathname;
+		if (!path || !main) { active = null; return; }
+		if (active?.path !== path) {
+			active = { path, total: readTotal(endpoint!, path) };
+			// no_session avoids a second, provider-side deduplication window.
+			void report({ path, title: main.dataset.bannerTitle || document.title, referrer, no_session: true });
 		}
-
-		// The theme uses a separate metadata row for cards. Only insert next
-		// to the date in the detail card; no row for hidden/encrypted metadata.
-		const row = main?.querySelector<HTMLElement>('.post-card .m3-blog-postmeta');
-		if (!row || row.querySelector('[data-article-views]')) return;
-		const badge = template!.content.firstElementChild!.cloneNode(true) as HTMLElement;
-		row.firstElementChild?.after(badge);
-		if (!badge.isConnected) return;
-		request?.abort();
-		const controller = new AbortController();
-		request = controller;
-		const query = new URLSearchParams({ path });
-		void (async () => {
-			try {
-				const res = await fetch(`/api/article-views?${query}`, { signal: controller.signal, credentials: 'omit' });
-				if (!res.ok) return;
-				const count = (await res.json())?.pageviews;
-				if (!Number.isSafeInteger(count) || count < 0 || controller.signal.aborted || !badge.isConnected) return;
-				badge.querySelector('[data-article-views-value]')!.textContent = new Intl.NumberFormat(document.documentElement.lang || 'zh-CN').format(count);
-				badge.hidden = false;
-			} catch { /* Network failure or a superseded page: keep it hidden. */ }
-		})();
+		const row = main.querySelector<HTMLElement>('.post-card .m3-blog-postmeta');
+		if (!row?.firstElementChild || row.querySelector('[data-article-views]')) return;
+		const visit = active;
+		const badge = prototype!.cloneNode(true) as HTMLElement;
+		row.firstElementChild.after(badge);
+		void visit.total.then(count => {
+			if (count === null || visit !== active || !badge.isConnected) return;
+			badge.querySelector('[data-article-views-value]')!.textContent = new Intl.NumberFormat(document.documentElement.lang || 'zh-CN').format(count);
+			badge.hidden = false;
+		});
 	}
-
 	document.addEventListener('swup:page:view', update);
 	update();
 }

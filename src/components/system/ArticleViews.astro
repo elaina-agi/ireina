@@ -1,9 +1,10 @@
 ---
 import MetaIcon from '@components/atoms/display/MetaIcon.astro';
-interface Props { config: { websiteId: string; scriptUrl: string } }
-const { config } = Astro.props;
+import { GOAT_ENDPOINT } from '../../analytics/config';
+interface Props { siteOrigin: string }
+const { siteOrigin } = Astro.props;
 ---
-<template id="article-views-template" data-website-id={config.websiteId} data-script-url={config.scriptUrl}>
+<template id="article-views-template" data-endpoint={GOAT_ENDPOINT} data-site-origin={siteOrigin}>
 	<span class="article-views" data-article-views hidden data-pagefind-ignore>
 		<MetaIcon icon="material-symbols:visibility-outline-rounded" />
 		<span><span data-article-views-value></span> 次浏览</span>

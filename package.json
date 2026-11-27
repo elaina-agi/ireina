@@ -13,7 +13,7 @@
     "test:motion": "node --test tests/motion-*.test.mjs",
     "test:site": "playwright test tests/site/motion.spec.ts tests/site/a11y.spec.ts tests/site/friends.spec.ts",
     "test:wallpaper": "node --test tests/wallpaper-*.test.mjs",
-    "test:article-views": "node --test tests/article-views-api.test.mjs",
+    "test:article-views": "node --test tests/article-views-goatcounter.test.mjs",
     "test:article-views:site": "playwright test tests/site/article-views.spec.ts",
     "test:friends": "node --test tests/friend-apply-*.test.mjs"
   },

@@ -1,290 +1,197 @@
 import { expect, test, type Page, type Request, type Route } from '@playwright/test';
 
-// Configure the local site (at build time for a preview), not just the Playwright process:
-// PUBLIC_UMAMI_SCRIPT_URL=https://umami.example.invalid/script.js  PUBLIC_UMAMI_WEBSITE_ID=00000000-0000-4000-8000-000000000001
-const tracker = 'https://umami.example.invalid/script.js';
-const api = '/api/article-views';
-const mian = '/posts/miancoach/';
-const ocr = '/posts/ocr-translate/';
-const counter = (page: Page) => page.locator('[data-article-views]');
-const count = (route: Route, pageviews: number) => route.fulfill({ json: { pageviews } });
-
+// Blog URL: /posts/slug/. GoatCounter key: /posts/slug (cleanPath removes the trailing slash).
+const prod = 'https://blog.eriiagi.com', host = 'https://elaina-agi.goatcounter.com';
+const endpoint = host + '/count', sdk = 'https://gc.zgo.at/count.js';
+const a = '/posts/miancoach', b = '/posts/ocr-translate';
+const url = (key: string) => `${key}/`;
+const countURL = (key: string) => `${host}/counter/${encodeURIComponent(key)}.json`;
+const badge = (page: Page) => page.locator('[data-article-views]');
+const template = '#article-views-template';
 test.use({ serviceWorkers: 'block', reducedMotion: 'reduce' });
 
 function gate() {
   let open!: () => void;
-  const waiting = new Promise<void>(resolve => { open = resolve; });
-  return { waiting, open };
+  const promise = new Promise<void>(r => { open = r; });
+  return { promise, open };
 }
-
-// Emulate the public tracker interface rather than patching the app's navigation logic.
-// Supply the *current* URL like Umami would, so a late callback must explicitly use its visit's URL.
-const fakeTracker = `(() => {
-  const script = document.currentScript;
-  const track = async update => {
-    const payload = {website: script.dataset.websiteId, url: location.pathname + location.search + location.hash};
-    const result = typeof update === 'function' ? update(payload) : payload;
-    await window.__recordArticleView(!payload.website?.trim() ? '[missing tracker website ID]' :
-      typeof update === 'function' ? result?.url : '[not a manual pageview]', Date.now());
-  };
-  window.umami = { track };
-  if (script.dataset.autoTrack !== 'false') void track();
-})();`;
-
-type Fakes = {
-  read?: (route: Route, path: string) => Promise<void>;
-  loadScript?: () => Promise<void>;
-  beforeArticleDocument?: () => Promise<void>;
-  blockScript?: boolean;
+type Visit = { path: string; title: string; referrer: string; no_session: boolean; time: number };
+type Boot = { endpoint: string; attr: boolean; preset: boolean; allowLocal: boolean };
+const log = () => ({ reads: [] as string[], visits: [] as Visit[], boots: [] as Boot[], requests: [] as string[] });
+type Options = {
+  events?: ReturnType<typeof log>; preserveOrigin?: boolean; blockSDK?: boolean; waitSDK?: Promise<void>;
+  onDocument?: () => Promise<void>; read?: (r: Route, key: string, origin: string) => Promise<void>;
 };
-
-async function mock(page: Page, baseURL: string | undefined, fakes: Fakes = {}) {
-  if (!baseURL || !['localhost', '127.0.0.1', '[::1]'].includes(new URL(baseURL).hostname)) {
-    throw new Error('Article views E2E requires a local TEST_BASE_URL');
-  }
-  const origin = new URL(baseURL).origin;
-  const tracked: string[] = [], trackTimes: number[] = [], reads: string[] = [];
-  let scriptRequests = 0;
-  await page.exposeFunction('__recordArticleView', (url: string, time: number) => {
-    tracked.push(url);
-    trackTimes.push(time);
+const fakeSDK = `(() => {
+  const s = document.currentScript, g = window.goatcounter || {};
+  const cfg = JSON.parse(s.dataset.goatcounterSettings || '{}');
+  void window.__gcBoot({endpoint: s.dataset.goatcounter || g.endpoint || '', attr: cfg.no_onload === true,
+    preset: g.no_onload === true, allowLocal: Boolean(cfg.allow_local || g.allow_local)});
+  window.goatcounter = {...g, count: (v = {}) => window.__gcVisit({path: v.path, title: v.title,
+    referrer: v.referrer, no_session: v.no_session, time: Date.now()})};
+  if (!(cfg.no_onload || g.no_onload)) void window.goatcounter.count({path:'[automatic]'});
+})();`;
+const json = (r: Route, origin: string, data: unknown, status = 200) => r.fulfill({
+  status, contentType: 'application/json', headers: { 'access-control-allow-origin': origin, 'cache-control': 'no-store' }, body: JSON.stringify(data),
+});
+async function mock(page: Page, base: string | undefined, opt: Options = {}) {
+  if (!base || !['localhost','127.0.0.1','[::1]'].includes(new URL(base).hostname)) throw Error('Loopback TEST_BASE_URL required');
+  const origin = new URL(base).origin, e = opt.events ?? log();
+  await page.exposeFunction('__gcBoot', (boot: Boot) => { e.boots.push(boot); });
+  await page.exposeFunction('__gcVisit', (v: Visit) => { e.visits.push(v); });
+  await page.route('**/*', async r => {
+    const req = r.request(), u = new URL(req.url());
+    if (u.origin !== origin) {
+      if (u.hostname === 'gc.zgo.at' || u.hostname.endsWith('.goatcounter.com')) e.requests.push(u.href);
+      if (u.href === sdk && req.method() === 'GET') {
+        if (opt.blockSDK) return r.abort('blockedbyclient');
+        await opt.waitSDK;
+        return r.fulfill({ contentType: 'application/javascript', headers: { 'access-control-allow-origin': origin }, body: fakeSDK });
+      }
+      const key = [a,b].find(key => u.href === countURL(key));
+      if (key && req.method() === 'GET') {
+        e.reads.push(key);
+        return opt.read ? opt.read(r,key,origin) : json(r,origin,{ count: key === a ? '1,234' : '98' });
+      }
+      return r.abort(); // Fail closed: no pixels, beacons, or other external resources are sent.
+    }
+    if (u.pathname.startsWith('/api/') || !['GET','HEAD'].includes(req.method())) return r.abort();
+    if (['/',url(a),url(b)].includes(u.pathname) && ['document','fetch','xhr'].includes(req.resourceType())) {
+      if (req.isNavigationRequest() && u.pathname !== '/') await opt.onDocument?.();
+      if (!opt.preserveOrigin) {
+        // Rewrite only this template attribute on loopback, including HTML fetched by Swup.
+        const response = await r.fetch({ maxRedirects: 0 });
+        expect(response.status()).toBe(200);
+        const html = await response.text();
+        const body = html.replace(/<template\b[^>]*\bid=["']article-views-template["'][^>]*>/i,
+          t => t.replace(/\bdata-site-origin=(["'])https:\/\/blog\.eriiagi\.com\1/, `data-site-origin="${origin}"`));
+        expect(body, `production template for ${u.pathname}`).not.toBe(html);
+        return r.fulfill({ response, body });
+      }
+    }
+    return r.continue();
   });
-  await page.route('**/*', async route => {
-    const req = route.request(), url = new URL(req.url());
-    if (url.href === tracker) {
-      scriptRequests++;
-      if (fakes.blockScript) return route.abort('blockedbyclient');
-      await fakes.loadScript?.();
-      return route.fulfill({ contentType: 'application/javascript', body: fakeTracker });
-    }
-    // Fail closed, even if the server was accidentally configured with production analytics.
-    if (url.origin !== origin) return route.abort();
-    if (url.pathname === api && req.method() === 'GET') {
-      const path = url.searchParams.get('path') ?? '';
-      reads.push(path);
-      if (![mian, ocr].includes(path)) return route.fulfill({ status: 400 });
-      return fakes.read ? fakes.read(route, path) : count(route, path === mian ? 124 : 267);
-    }
-    if (url.pathname.startsWith('/api/') || !['GET', 'HEAD'].includes(req.method())) return route.abort();
-    if (req.isNavigationRequest() && req.resourceType() === 'document' && [mian, ocr].includes(url.pathname)) {
-      await fakes.beforeArticleDocument?.();
-    }
-    return route.continue();
-  });
-  return { tracked, trackTimes, reads, get scriptRequests() { return scriptRequests; } };
+  return e;
 }
-
-// Wait for the real Swup lifecycle, not just the URL change that precedes the DOM swap.
-async function navigate(page: Page, path: string, click?: () => Promise<void>) {
-  await page.waitForFunction(() => Boolean(window.swup));
-  const rendered = page.evaluate(dest => new Promise<void>(resolve => {
-    const done = () => {
-      if (location.pathname !== dest) return;
-      document.removeEventListener('swup:page:view', done);
-      resolve();
-    };
+const hits = (e: ReturnType<typeof log>) => e.visits.map(v => v.path);
+async function jump(p: Page, path: string, click?: () => Promise<void>) {
+  await p.waitForFunction(() => Boolean(window.swup));
+  const swapped = p.evaluate(dest => new Promise<void>(resolve => {
+    function done() { if (location.pathname === dest) { document.removeEventListener('swup:page:view', done); resolve(); } }
     document.addEventListener('swup:page:view', done);
   }), path);
-  await Promise.all([rendered, click ? click() : page.evaluate(dest => { window.swup!.navigate(dest); }, path)]);
+  await Promise.all([swapped, click ? click() : p.evaluate(dest => { window.swup!.navigate(dest); }, path)]);
+}
+const painted = (p: Page) => p.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+async function shows(p: Page, n: number) {
+  await expect(badge(p)).toHaveCount(1); await expect(badge(p)).toBeVisible();
+  await expect.poll(async () => (await badge(p).innerText()).replace(/[,，\s]/g,'').match(/\d+/g)).toEqual([String(n)]);
 }
 
-// Allow event handlers, pending fetch continuations and paint to run before negative assertions.
-const afterPaint = (page: Page) => page.evaluate(() => new Promise<void>(resolve => {
-  requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
-}));
-
-async function shows(page: Page, n: number) {
-  await expect(counter(page)).toHaveCount(1);
-  await expect(counter(page)).toBeVisible();
-  await expect(counter(page)).toContainText(new RegExp(`(?:^|\\D)${n}(?!\\d)`));
-}
-
-test('direct article visit tracks its canonical path once and displays its API total', async ({ page, baseURL }) => {
-  const stats = await mock(page, baseURL);
-  await page.goto(`${mian}?ref=example#section`, { waitUntil: 'domcontentloaded' });
-  await shows(page, 124);
-  await expect.poll(() => stats.tracked).toEqual([mian]);
-  expect(stats.reads).toContain(mian);
+test('unmodified production origin never fetches the SDK or counts on a preview', async ({page, baseURL}) => {
+  const e = await mock(page,baseURL,{preserveOrigin:true}); await page.goto(url(a));
+  await expect(page.locator(template)).toHaveAttribute('data-site-origin',prod);
+  await expect(page.locator(template)).toHaveAttribute('data-endpoint',endpoint);
+  await jump(page,url(b)); await painted(page);
+  await expect(badge(page)).toBeHidden(); expect(e.requests).toEqual([]); expect(e.visits).toEqual([]);
 });
 
-test('home cards stay clean; hash, duplicate view events and immediate re-entry do not add impressions', async ({ page, baseURL }) => {
-  let serverTotal = 124;
-  const stats = await mock(page, baseURL, { read: route => count(route, serverTotal) });
-  await page.goto('/', { waitUntil: 'domcontentloaded' });
-  const card = page.locator(`.m3-blog-postcard__title[href="${mian}"]`);
-  await expect(card).toBeVisible();
-  await expect(counter(page)).toHaveCount(0);
-  expect(stats.scriptRequests).toBe(0);
-  await navigate(page, mian, () => card.click());
-  await shows(page, 124);
-  await expect.poll(() => stats.tracked).toEqual([mian]);
-  await page.evaluate(async () => {
-    const changed = new Promise<void>(resolve => window.addEventListener('hashchange', () => resolve(), { once: true }));
-    location.hash = 'article-views-test-anchor';
-    await changed;
-    for (let i = 0; i < 2; i++) document.dispatchEvent(new CustomEvent('swup:page:view', { bubbles: true }));
+test('direct entry reads a formatted public count and reports one manual no-session view', async ({page, baseURL}) => {
+  const e = await mock(page,baseURL); await page.goto(url(a)+'?from=example#intro'); await shows(page,1234);
+  await expect.poll(() => hits(e)).toEqual([a]); expect(e.reads).toEqual([a]);
+  expect(e.requests.slice().sort()).toEqual([countURL(a),sdk].sort());
+  expect(e.boots).toEqual([{endpoint,attr:true,preset:true,allowLocal:false}]);
+  expect(e.visits[0]).toMatchObject({path:a,title:expect.stringMatching(/MianCoach/i),no_session:true});
+});
+
+test('home, anchors and duplicate Swup notifications do not count; returning rereads the total', async ({page, baseURL}) => {
+  let total='21'; const e=await mock(page,baseURL,{read:(r,_,o)=>json(r,o,{count:total})});
+  await page.goto('/'); await expect(badge(page)).toHaveCount(0); expect(e.requests).toEqual([]);
+  const card=page.locator(`.m3-blog-postcard__title[href="${url(a)}"]`);
+  await jump(page,url(a),()=>card.click()); await shows(page,21); await expect.poll(()=>hits(e)).toEqual([a]);
+  await page.evaluate(async()=>{
+    const changed=new Promise<void>(r=>window.addEventListener('hashchange',()=>r(),{once:true}));
+    location.hash='gc-anchor'; await changed;
+    document.dispatchEvent(new Event('swup:page:view')); document.dispatchEvent(new Event('swup:page:view'));
   });
-  await afterPaint(page);
-  expect(stats.tracked).toEqual([mian]);
-  await navigate(page, '/');
-  await expect(counter(page)).toHaveCount(0);
-  serverTotal = 125;
-  await navigate(page, mian, () => card.click());
-  await shows(page, 125);
-  await afterPaint(page);
-  expect(stats.reads).toEqual([mian, mian]);
-  expect(stats.tracked).toEqual([mian]);
+  await painted(page); expect(e.reads).toEqual([a]); expect(hits(e)).toEqual([a]);
+  await jump(page,'/'); total='22'; await jump(page,url(a),()=>card.click()); await shows(page,22); await painted(page);
+  expect(e.reads).toEqual([a,a]); expect(hits(e)).toEqual([a]);
 });
 
-const start = Date.UTC(2026, 10, 27, 12);
-const windowMs = 30 * 60_000;
-
-test('hard reloads query fresh totals but do not renew the fixed 30-minute window', async ({ page, baseURL }) => {
-  let total = 40;
-  const stats = await mock(page, baseURL, { read: route => count(route, ++total) });
-  // Only Date is fixed; the page, network, Swup and animation timers still run normally.
-  await page.clock.setFixedTime(start);
-  await page.goto(`${mian}?from=homepage#intro`);
-  await shows(page, 41);
-  await expect.poll(() => stats.trackTimes).toEqual([start]);
-
-  await page.clock.setFixedTime(start + windowMs - 1);
-  await page.reload();
-  await shows(page, 42);
-  await afterPaint(page);
-  expect(stats.trackTimes).toEqual([start]);
-  // Load a different article while the clock is still 29:59.999. This also
-  // gives the previous visit time to settle before the boundary is advanced.
-  await navigate(page, ocr);
-  await shows(page, 43);
-  await expect.poll(() => stats.tracked).toEqual([mian, ocr]);
-
-  await page.clock.setFixedTime(start + windowMs);
-  await navigate(page, mian);
-  await shows(page, 44);
-  await expect.poll(() => stats.tracked).toEqual([mian, ocr, mian]);
-  expect(stats.trackTimes).toEqual([start, start + windowMs - 1, start + windowMs]);
-  expect(stats.reads).toEqual([mian, mian, ocr, mian]);
-
-  // B's window started only one millisecond ago: a new impression for A must
-  // not reset or consume B's independent window.
-  await navigate(page, ocr);
-  await shows(page, 45);
-  await afterPaint(page);
-  expect(stats.tracked).toEqual([mian, ocr, mian]);
-  expect(stats.reads).toEqual([mian, mian, ocr, mian, ocr]);
+test('fixed window survives refresh and expires at exactly 30 minutes for each article', async ({page,baseURL})=>{
+  const e=await mock(page,baseURL), start=Date.UTC(2026,10,27,12), span=30*60_000;
+  await page.clock.setFixedTime(start); await page.goto(url(a)); await shows(page,1234); await expect.poll(()=>hits(e)).toEqual([a]);
+  await page.clock.setFixedTime(start+span-1); await page.reload(); await shows(page,1234);
+  await jump(page,url(b)); await shows(page,98); await expect.poll(()=>hits(e)).toEqual([a,b]);
+  await page.clock.setFixedTime(start+span); await jump(page,url(a)); await shows(page,1234); await expect.poll(()=>hits(e)).toEqual([a,b,a]);
+  await jump(page,url(b)); await shows(page,98); await painted(page);
+  expect(e.visits.map(v=>v.time)).toEqual([start,start+span-1,start+span]); expect(e.reads).toEqual([a,a,b,a,b]);
+  expect(e.visits.every(v=>v.no_session===true)).toBe(true);
 });
 
-test('two tabs concurrently opening the same canonical article share one impression but each reads its total', async ({ page, context, baseURL }) => {
-  const second = await context.newPage();
-  const documents = gate();
-  let waiting = 0;
-  // Start the two first visits together, without assuming that a suppressed tab
-  // must (or must not) download the tracker. These are real pages in one origin.
-  async function beforeArticleDocument() {
-    if (++waiting === 2) documents.open();
-    await documents.waiting;
-  }
+test('concurrent tabs visiting and refreshing one article: four reads, one count',async({page,context,baseURL})=>{
+  const second=await context.newPage(),events=log(),barrier=gate(); let arrived=0;
+  const opt={events,onDocument:async()=>{if(++arrived===2)barrier.open();await barrier.promise;}};
   try {
-    const [firstStats, secondStats] = await Promise.all([
-      mock(page, baseURL, { beforeArticleDocument }), mock(second, baseURL, { beforeArticleDocument }),
-    ]);
-    await Promise.all([page.goto(mian), second.goto(`${mian}?ref=tab#intro`)]);
-    await Promise.all([shows(page, 124), shows(second, 124)]);
-    const combined = () => [...firstStats.tracked, ...secondStats.tracked];
-    await expect.poll(combined).toEqual([mian]);
-    await Promise.all([afterPaint(page), afterPaint(second)]);
-    expect(combined()).toEqual([mian]);
-    // Reload each tab as well: neither gets a fresh per-tab or per-document window.
-    await Promise.all([page.reload(), second.reload()]);
-    await Promise.all([shows(page, 124), shows(second, 124)]);
-    await Promise.all([afterPaint(page), afterPaint(second)]);
-    expect(combined()).toEqual([mian]);
-    expect(firstStats.reads).toEqual([mian, mian]);
-    expect(secondStats.reads).toEqual([mian, mian]);
-  } finally {
-    documents.open();
-    await second.close();
-  }
+    await Promise.all([mock(page,baseURL,opt),mock(second,baseURL,opt)]);
+    await Promise.all([page.goto(url(a)),second.goto(url(a)+'?tab=2#intro')]);
+    await Promise.all([shows(page,1234),shows(second,1234)]); await expect.poll(()=>hits(events)).toEqual([a]);
+    await Promise.all([page.reload(),second.reload()]); await Promise.all([shows(page,1234),shows(second,1234)]);
+    await Promise.all([painted(page),painted(second)]); expect(hits(events)).toEqual([a]); expect(events.reads).toEqual([a,a,a,a]);
+  } finally {barrier.open();await second.close();}
 });
 
-for (const failure of ['unavailable', 'missing count'] as const) {
-  test(`read API ${failure}: hide the count, never substitute zero`, async ({ page, baseURL }) => {
-    const stats = await mock(page, baseURL, { read: route => failure === 'unavailable'
-      ? route.fulfill({ status: 503, json: { error: 'unavailable' } }) : route.fulfill({ json: {} }) });
-    const response = page.waitForResponse(res => new URL(res.url()).pathname === api);
-    await page.goto(ocr, { waitUntil: 'domcontentloaded' });
-    await (await response).finished();
-    await expect.poll(() => stats.tracked).toEqual([ocr]);
-    await afterPaint(page);
-    await expect(counter(page)).toBeHidden();
+for (const failure of ['404','invalid JSON','unknown count'] as const) {
+  test(`${failure} never substitutes zero or prevents collection`,async({page,baseURL})=>{
+    const e=await mock(page,baseURL,{read:(r,_,o)=>failure==='404'?json(r,o,{count:'0'},404):failure==='invalid JSON'
+      ?r.fulfill({headers:{'access-control-allow-origin':o},contentType:'application/json',body:'{bad'}):json(r,o,{count:'unknown'})});
+    const response=page.waitForResponse(r=>r.url()===countURL(a)); await page.goto(url(a));
+    // Non-OK responses are intentionally not consumed; wait for headers, not body drain.
+    expect((await response).status()).toBe(failure==='404'?404:200);
+    await expect.poll(()=>hits(e)).toEqual([a]); await painted(page); await expect(badge(page)).toBeHidden(); expect(e.reads).toEqual([a]);
   });
 }
 
-test('a failed tracker load leaves the window available; a successful refresh reports and both totals display', async ({ page, baseURL }) => {
-  const fakes: Fakes = { blockScript: true, read: route => count(route, 0) };
-  const stats = await mock(page, baseURL, fakes);
-  const failed = page.waitForEvent('requestfailed', req => req.url() === tracker);
-  await page.goto(ocr);
-  await failed;
-  await shows(page, 0); // Genuine zero is independent of tracking.
-  expect(stats.tracked).toEqual([]);
-
-  fakes.blockScript = false;
-  fakes.read = route => count(route, 19);
-  await page.reload();
-  await shows(page, 19);
-  await expect.poll(() => stats.tracked).toEqual([ocr]);
-  expect(stats.reads).toEqual([ocr, ocr]);
+test('blocked SDK consumes no claim: real zero displays and next refresh can count',async({page,baseURL})=>{
+  const opt:Options={blockSDK:true,read:(r,_,o)=>json(r,o,{count:'0'})};
+  const e=await mock(page,baseURL,opt), failed=page.waitForEvent('requestfailed',r=>r.url()===sdk);
+  await page.goto(url(a)); await failed; await shows(page,0); expect(hits(e)).toEqual([]);
+  opt.blockSDK=false; await page.reload(); await shows(page,0); await expect.poll(()=>hits(e)).toEqual([a]); expect(e.reads).toEqual([a,a]);
 });
 
-test('when browser storage is denied the total remains readable and no impressions are sent', async ({ page, baseURL }) => {
-  // Simulate a browser privacy policy, not a particular DB name, object store or schema.
-  await page.addInitScript(() => Object.defineProperty(window, 'indexedDB', {
-    configurable: true,
-    get() { throw new DOMException('Storage is denied', 'SecurityError'); },
-  }));
-  const stats = await mock(page, baseURL);
-  await page.goto(mian);
-  await shows(page, 124);
-  await navigate(page, ocr);
-  await shows(page, 267);
-  await afterPaint(page);
-  expect(stats.reads).toEqual([mian, ocr]);
-  expect(stats.tracked).toEqual([]);
-});
-
-test('fast client navigation preserves both visits; a late first total cannot replace the second', async ({ page, baseURL }) => {
-  const script = gate(), firstRead = gate();
-  const stats = await mock(page, baseURL, {
-    loadScript: () => script.waiting,
-    read: async (route, path) => {
-      if (path === mian) await firstRead.waiting;
-      await count(route, path === mian ? 981 : 267);
-    },
+for(const setting of ['DNT','GPC','denied storage'] as const){
+  test(`${setting} permits reads but never counts a visit`,async({page,baseURL})=>{
+    await page.addInitScript(s=>{
+      if(s==='denied storage')Object.defineProperty(window,'indexedDB',{configurable:true,get(){throw new DOMException('blocked','SecurityError');}});
+      else Object.defineProperty(navigator,s==='DNT'?'doNotTrack':'globalPrivacyControl',{configurable:true,value:s==='DNT'?'1':true});
+    },setting);
+    const e=await mock(page,baseURL); await page.goto(url(a)); await shows(page,1234); await jump(page,url(b)); await shows(page,98); await painted(page);
+    expect(hits(e)).toEqual([]); expect(e.reads).toEqual([a,b]); if(setting!=='denied storage')expect(e.requests).not.toContain(sdk);
   });
-  // Abort-on-navigation and ignore-on-arrival are both valid ways to reject an obsolete response.
-  let firstFinished = false;
-  const onFirstDone = (req: Request) => {
-    const url = new URL(req.url());
-    if (url.pathname === api && url.searchParams.get('path') === mian) firstFinished = true;
-  };
-  page.on('requestfinished', onFirstDone);
-  page.on('requestfailed', onFirstDone);
-  try {
-    await page.goto(mian, { waitUntil: 'domcontentloaded' });
-    await expect.poll(() => stats.reads).toContain(mian);
-    await expect.poll(() => stats.scriptRequests).toBeGreaterThan(0);
-    await navigate(page, ocr);
-    await shows(page, 267); // Reading does not wait for analytics.
-    script.open();
-    await expect.poll(() => [...stats.tracked].sort()).toEqual([mian, ocr].sort());
-    firstRead.open();
-    await expect.poll(() => firstFinished).toBe(true);
-    await afterPaint(page);
-    await shows(page, 267);
-  } finally {
-    firstRead.open();
-    script.open();
-  }
+}
+
+test('slow SDK does not delay reads or Swup; delayed counts retain the original target and title',async({page,baseURL})=>{
+  const script=gate(), e=await mock(page,baseURL,{waitSDK:script.promise});
+  try{
+    await page.goto(url(a),{waitUntil:'domcontentloaded'}); await shows(page,1234); await expect.poll(()=>e.requests.filter(u=>u===sdk).length).toBe(1);
+    await jump(page,url(b)); await shows(page,98); expect(hits(e)).toEqual([]);
+    script.open(); await expect.poll(()=>[...hits(e)].sort()).toEqual([a,b].sort());
+    expect(e.visits.find(v=>v.path===a)?.title).toMatch(/MianCoach/i);
+    const from = e.visits.find(v=>v.path===b)!;
+    expect(from).toMatchObject({title:expect.stringMatching(/OCR/i),no_session:true});
+    const referrer = new URL(from.referrer, baseURL);
+    expect(referrer.pathname).toBe(url(a)); expect(referrer.search + referrer.hash).toBe('');
+  }finally{script.open();}
+});
+
+test('late counter response for a previous article never overwrites the visible one',async({page,baseURL})=>{
+  const first=gate();let finished=false;
+  const record=(r:Request)=>{if(r.url()===countURL(a))finished=true;}; page.on('requestfinished',record);page.on('requestfailed',record);
+  const e=await mock(page,baseURL,{read:async(r,k,o)=>{if(k===a)await first.promise;await json(r,o,{count:k===a?'91':'27'});}});
+  try{
+    await page.goto(url(a),{waitUntil:'domcontentloaded'});await expect.poll(()=>hits(e)).toEqual([a]);await expect.poll(()=>e.reads).toContain(a);
+    await jump(page,url(b));await shows(page,27);first.open();await expect.poll(()=>finished).toBe(true);await painted(page);await shows(page,27);
+    await expect.poll(()=>hits(e)).toEqual([a,b]);
+  }finally{first.open();}
 });
